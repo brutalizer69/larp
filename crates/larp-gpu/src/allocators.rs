@@ -213,7 +213,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity, return_home};
+    use super::{COPY, DIRECT, Home, drain_preserving_capacity, return_home, take_from_home};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -295,6 +295,66 @@ mod tests {
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn take_from_home_attaches_weak_and_round_trips_through_return_home() {
+        struct FakeAlloc(usize, std::sync::Weak<Home<FakeAlloc>>);
+
+        let free_count = AtomicUsize::new(0);
+        let heavy = Arc::new(Home::<FakeAlloc>::new());
+        let light = Arc::new(Home::<FakeAlloc>::new());
+        let mut made = 0usize;
+        let mut resets = 0usize;
+
+        // First take on heavy thread misses its empty home and creates id 1
+        // bound to heavy's Weak<Home>.
+        let a = take_from_home(DIRECT, Some(&heavy), &free_count, |weak| -> Result<_, ()> {
+            made += 1;
+            Ok(FakeAlloc(made, weak))
+        })
+        .unwrap();
+        assert_eq!(a.0, 1);
+        assert_eq!(made, 1);
+
+        // Returning it via its stored Weak places it back in heavy's home.
+        let a_weak = a.1.clone();
+        assert!(return_home(&a_weak, DIRECT, a, &free_count, |_| resets += 1));
+        assert_eq!(resets, 1);
+        assert_eq!(free_count.load(Relaxed), 1);
+
+        // Light thread must not pop heavy's allocator; it creates its own id 2.
+        let b = take_from_home(DIRECT, Some(&light), &free_count, |weak| -> Result<_, ()> {
+            made += 1;
+            Ok(FakeAlloc(made, weak))
+        })
+        .unwrap();
+        assert_eq!(b.0, 2);
+        assert_eq!(made, 2);
+        assert_eq!(free_count.load(Relaxed), 1);
+
+        // Heavy thread reuses its own id 1 without invoking the factory.
+        let a_reused = take_from_home(DIRECT, Some(&heavy), &free_count, |_| -> Result<_, ()> {
+            made += 1;
+            Ok(FakeAlloc(made, std::sync::Weak::new()))
+        })
+        .unwrap();
+        assert_eq!(a_reused.0, 1);
+        assert_eq!(made, 2);
+        assert_eq!(free_count.load(Relaxed), 0);
+
+        // Thread-ending path (home = None) binds a dead Weak so return_home
+        // skips reset and drops the allocator.
+        let dying = take_from_home(DIRECT, None, &free_count, |weak| -> Result<_, ()> {
+            made += 1;
+            Ok(FakeAlloc(made, weak))
+        })
+        .unwrap();
+        assert_eq!(dying.0, 3);
+        let dying_weak = dying.1.clone();
+        assert!(!return_home(&dying_weak, DIRECT, dying, &free_count, |_| resets += 1));
+        assert_eq!(resets, 1);
+        assert_eq!(free_count.load(Relaxed), 0);
     }
 }
 
@@ -384,28 +444,38 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
+/// Pops a reset item of `kind` from `home`, or constructs a new one bound to
+/// `home`'s `Weak` reference (an empty `Weak` when `home` is `None`).
+fn take_from_home<T, E>(
+    kind: usize,
+    home: Option<&Arc<Home<T>>>,
+    free_count: &AtomicUsize,
+    make: impl FnOnce(Weak<Home<T>>) -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(kept) = home.and_then(|h| h.pop(kind, free_count)) {
+        return Ok(kept);
+    }
+    make(home.map(Arc::downgrade).unwrap_or_default())
+}
+
 /// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
 /// taken by a thread (`taken`) or by one list alone.
 fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
-    let pooled = match kept {
-        Some(p) => p,
-        None => {
-            let Some(host) = crate::host::host() else {
-                return Err(windows::core::Error::empty());
-            };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled {
-                allocator,
-                kind,
-                home: home.map(Arc::downgrade).unwrap_or_default(),
-                state: Mutex::default(),
-            })
-        }
-    };
+    let pooled = take_from_home(kind, home, &FREE_COUNT, |weak_home| {
+        let Some(host) = crate::host::host() else {
+            return Err(windows::core::Error::empty());
+        };
+        crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+        // SAFETY: plain object creation.
+        let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+        COUNTS[ALIVE].fetch_add(1, Relaxed);
+        Ok(Arc::new(Pooled {
+            allocator,
+            kind,
+            home: weak_home,
+            state: Mutex::default(),
+        }))
+    })?;
     lock(&pooled).taken = taken;
     Ok(pooled)
 }
